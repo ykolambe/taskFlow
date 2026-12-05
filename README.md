@@ -216,6 +216,6 @@ prisma/
 └── seed.ts
 docs/                             # mobile, web push, client-exposure notes
 android/  ios/                    # Capacitor native projects
-public/                           # PWA assets, sw.js, uploaded media
+public/                           # PWA assets and sw.js. avatars/, attachments/, and chat-media/ hold runtime uploads (gitignored; .gitkeep only)
 scripts/                          # seed helpers, PWA icons, client audit
 ```
