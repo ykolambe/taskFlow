@@ -9,3 +9,17 @@ out/
 
 # Dependencies
 node_modules/
+
+# macOS Finder metadata
+.DS_Store
+
+# TypeScript incremental build info
+*.tsbuildinfo
+
+# Runtime user uploads. Directories stay via .gitkeep.
+public/avatars/*
+!public/avatars/.gitkeep
+public/attachments/*
+!public/attachments/.gitkeep
+public/chat-media/*
+!public/chat-media/.gitkeep
