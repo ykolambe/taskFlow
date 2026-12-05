@@ -1,329 +1,221 @@
-# TaskFlow — Multi-Tenant Task Management SaaS
+# TaskFlow
 
-A beautiful, mobile-optimized multi-tenant SaaS platform for team task management with organizational hierarchy.
+TaskFlow is a multi-tenant task-management SaaS. A platform owner provisions companies, and each company gets its own workspace for org hierarchy, tasks, approvals, chat, and optional AI. The app is a Next.js (App Router) server backed by Prisma and PostgreSQL, with Stripe for self-service billing, Gemini for server-side leadership briefs and Q&A, and a Progressive Web App plus a Capacitor shell for Android and iOS.
 
-## ✨ Features
+## Features
 
-### Platform Owner
-- 🏢 Create & manage multiple companies (tenants)
-- 🔑 Generate/regenerate super admin credentials per company
-- 📊 Platform-level dashboard with stats
-- ⚙️ Enable/disable companies and modules
+- **Platform console.** Create and enable companies, toggle modules, and issue or reset each tenant’s super-admin credentials.
+- **Tenant workspaces.** Org chart from role levels and reporting lines, a team directory, and an approval queue for adding members.
+- **Tasks.** Default flow is To Do → In Progress → Ready for Review → Completed. Statuses are configurable per company. Completed work can be archived. Priorities, comments, and attachments are supported.
+- **Recurring tasks.** Daily, weekly (selected weekdays), or monthly. Chat and recurring access also require the matching billing add-on.
+- **AI (Gemini).** An executive brief on the tenant dashboard, and LeaderGPT: natural-language Q&A grounded in tenant SQL, plus a confirm-before-create bulk task command. Keys stay on the server. If Gemini is unavailable, the brief falls back to a summary built from current metrics.
+- **Billing.** Free workspaces are seat-capped. Pro signup goes through Stripe Checkout. Chat, recurring tasks, AI, and Content Studio are separate add-ons.
+- **Mobile.** Installable PWA (including a per-workspace manifest) and Capacitor projects under `android/` and `ios/`. See [docs/MOBILE.md](docs/MOBILE.md).
 
-### Per-Company (Tenant)
-- 🌳 **Org Chart** — Beautiful tree visualization with custom role levels
-- ✅ **Task Management** — Full workflow: To Do → In Progress → Ready for Review → Completed
-- 📋 **Task Rules** — Assignee submits, creator/upper levels complete; completed tasks auto-archive
-- 🔄 **Recurring Tasks** — Daily, weekly (specific days), or monthly
-- 👥 **Team Management** — Add members with optional approval workflow
-- 📬 **Approval Requests** — Lower levels request new members, managers approve/reject
-- 🎨 **Beautiful UI** — Dark mode, mobile-first, smooth experience
+## Architecture
 
----
+```mermaid
+flowchart TB
+  subgraph clients [Clients]
+    Web[Browser and PWA]
+    Cap[Capacitor WebView]
+  end
 
-## 🚀 Quick Start
+  subgraph app [Next.js App Router]
+    MW["middleware.ts<br/>subdomain rewrite and session check"]
+    UI["Pages: /platform and /t/slug"]
+    API[Route handlers under /api]
+  end
+
+  Web --> MW
+  Cap --> MW
+  MW --> UI
+  UI --> API
+  API --> DB[(PostgreSQL via Prisma)]
+  API --> Stripe[Stripe Checkout and webhooks]
+  API --> Gemini[Gemini API]
+  API --> Files[Uploads: local disk or S3]
+  API --> Mail[Resend]
+  API --> Push[Web Push]
+```
+
+Requests hit one Next.js app. `src/middleware.ts` rewrites `{slug}.ROOT_DOMAIN` onto `/t/{slug}` and checks httpOnly session cookies before protected platform and tenant routes. Tenant rows are scoped by `companyId`. Optional per-tenant runtime metadata (shared vs dedicated targets, secret refs, AI budget) lives in `TenantInfraConfig` and is applied by the provisioning job APIs, not by a second codebase.
+
+## Tech stack
+
+| Area | Choice |
+| --- | --- |
+| App | Next.js 16 (App Router), React 18, TypeScript |
+| UI | Tailwind CSS |
+| Data | PostgreSQL, Prisma 5 |
+| Auth | bcrypt password hashes, HMAC JWTs via `jose`, httpOnly cookies |
+| Billing | Stripe Checkout, signed webhooks, idempotent event records |
+| AI | Gemini (`GEMINI_MODEL`, default `gemini-2.0-flash`), called only from server routes |
+| Files | Local `public/` uploads or S3-compatible storage (`@aws-sdk/client-s3`) |
+| Email | Resend (password reset and signup OTP) |
+| Mobile | Web App Manifest, `public/sw.js`, Capacitor 8 |
+| Push | `web-push` with VAPID keys |
+
+Versions are the ones declared in `package.json` / `package-lock.json`.
+
+## Engineering decisions
+
+**Multi-tenancy.** One deployment serves every company. `Company.slug` is unique. Users are unique on `(email, companyId)` and `(username, companyId)`. Platform admins are a separate `platform_owners` table, not tenant users. In production, set `ROOT_DOMAIN` so `acme.yourdomain.com` rewrites to `/t/acme`. Locally, open `/t/{slug}` directly. A company can also store dedicated backend, frontend, and database targets; database passwords are secret refs, not plaintext columns.
+
+**JWT secret enforcement.** `src/lib/jwtSecret.ts` is the only signing material for session JWTs and OTP hashing. In production it throws if `JWT_SECRET` is missing or shorter than 32 characters, so a deploy cannot silently sign sessions with the dev fallback. Outside production a missing secret uses a local fallback, and a short secret logs a warning.
+
+**Client-exposure audit.** Anything named `NEXT_PUBLIC_*` is inlined into the browser bundle. `npm run security:audit-client` lists those touchpoints and flags API routes that may return a raw `Error.message`. The review notes, including what the browser always receives and the security headers in `next.config.ts`, are in [docs/SECURITY_CLIENT_EXPOSURE.md](docs/SECURITY_CLIENT_EXPOSURE.md).
+
+**Stripe billing.** Self-service signup is off until `PUBLIC_SIGNUP_ENABLED=true`. `POST /api/public/checkout` creates a Checkout Session and a `PendingTenantSignup` row. `POST /api/webhooks/stripe` verifies `Stripe-Signature`, ignores duplicate event ids, fulfills the pending tenant on `checkout.session.completed`, and syncs `subscriptionStatus` on subscription updates and deletes. Free plans use `FREE_PLAN_SEAT_LIMIT` (default 5). An active Pro subscription is unlimited seats and is billed per seat in Stripe. Add-on flags on `CompanyBilling` gate chat, recurring tasks, AI, and Content Studio APIs.
+
+## Quick start
 
 ### Prerequisites
+
 - Node.js 18+
 - PostgreSQL 14+
 
 ### 1. Install dependencies
+
 ```bash
 npm install
 ```
 
-### 2. Set up environment variables
+### 2. Environment
+
 ```bash
 cp .env.example .env
 ```
-Edit `.env` and update the `DATABASE_URL` with your PostgreSQL connection string.
 
-### 3. Set up the database
+Set `DATABASE_URL` to a `postgresql://` or `postgres://` URL. The rest of `.env.example` is optional until you turn on that integration (Stripe, Resend, S3, Gemini, web push, provisioning). Generate a production JWT with `openssl rand -base64 48` and put it in `JWT_SECRET` (at least 32 characters).
+
+### 3. Database
+
 ```bash
-# Push schema to database
 npm run db:push
-
-# Seed with demo data
 npm run db:seed
 ```
 
-### 4. Start development server
+`db:push` applies `prisma/schema.prisma`. `db:seed` creates the platform owner and the Acme demo company. Override the platform owner with `PLATFORM_EMAIL`, `PLATFORM_PASSWORD`, and `PLATFORM_NAME` before seeding. To upsert only that owner later:
+
+```bash
+npm run db:platform-owner
+```
+
+### 4. Run
+
 ```bash
 npm run dev
 ```
 
----
+The dev server listens on port 3000.
 
-## 🔐 Default Credentials
+### Seed logins
 
-After seeding, you'll have:
+These accounts exist only after `npm run db:seed`. They are local demo passwords from `prisma/seed.ts`.
 
-### Platform Owner
-| URL | `http://localhost:3000/platform/login` |
-|-----|-------|
-| Email | `admin@platform.com` |
-| Password | `Platform@123` |
+| Who | URL | Email | Password |
+| --- | --- | --- | --- |
+| Platform owner | http://localhost:3000/platform/login | `admin@platform.com` | `Platform@123` |
+| Acme super admin | http://localhost:3000/t/acme/login | `admin@acme.com` | `Admin@123` |
+| Manager | same | `manager@acme.com` | `Manager@123` |
+| Supervisor | same | `alex@acme.com` | `Alex@123` |
+| Supervisor | same | `maria@acme.com` | `Maria@123` |
+| Team member | same | `tom@acme.com` | `Tom@123` |
+| Team member | same | `lisa@acme.com` | `Lisa@123` |
+| Team member | same | `mike@acme.com` | `Mike@123` |
 
-### Demo Company: Acme Corp
-| URL | `http://localhost:3000/t/acme/login` |
-|-----|-------|
-| Super Admin | `admin@acme.com` / `Admin@123` |
-| Manager | `manager@acme.com` / `Manager@123` |
-| Supervisor 1 | `alex@acme.com` / `Alex@123` |
-| Supervisor 2 | `maria@acme.com` / `Maria@123` |
-| Team Member | `tom@acme.com` / `Tom@123` |
-| Team Member | `lisa@acme.com` / `Lisa@123` |
-| Team Member | `mike@acme.com` / `Mike@123` |
+If you set `PLATFORM_EMAIL` / `PLATFORM_PASSWORD` before seeding, the platform row uses those values instead of the defaults above.
 
----
+### URLs
 
-## Mobile apps (Android / iOS)
-
-TaskFlow is a **PWA** (install from the browser) with an optional **Capacitor** wrapper for App Store / Play Store. See **[docs/MOBILE.md](docs/MOBILE.md)** for the distribution decision, PWA checklist, Capacitor commands, and auth/WebView testing notes.
-
----
-
-## 📱 URL Structure
-
-### Local Development
 ```
-http://localhost:3000/platform/login     ← Platform owner login
-http://localhost:3000/platform/dashboard ← Platform dashboard
-http://localhost:3000/t/[slug]/login     ← Tenant login
-http://localhost:3000/t/[slug]/dashboard ← Tenant dashboard
+http://localhost:3000/platform/login       platform owner
+http://localhost:3000/platform/dashboard
+http://localhost:3000/t/[slug]/login       tenant
+http://localhost:3000/t/[slug]/dashboard
 ```
 
-### Production (Subdomain)
-```
-https://app.yourdomain.com/platform/login
-https://company1.yourdomain.com/dashboard
-```
+With `ROOT_DOMAIN=yourdomain.com`, middleware rewrites `https://company1.yourdomain.com/dashboard` to the `/t/company1` routes. Point `*.yourdomain.com` at the app. There is no hosted demo URL in this repo.
 
-To enable subdomain routing in production, set `ROOT_DOMAIN=yourdomain.com` in `.env`.
+### Scripts
 
----
+| Script | What it does |
+| --- | --- |
+| `npm run dev` | Next.js dev server |
+| `npm run build` / `npm start` | Production build and server (`prebuild` runs `prisma generate`) |
+| `npm run db:push` | Push the Prisma schema |
+| `npm run db:seed` | Seed platform owner and Acme demo data |
+| `npm run db:platform-owner` | Upsert the platform owner from `.env` |
+| `npm run db:studio` | Prisma Studio |
+| `npm run db:reset` | Force-reset the schema and re-seed |
+| `npm run pwa:icons` | Regenerate PWA PNGs from `public/icon.svg` |
+| `npm run security:audit-client` | List `NEXT_PUBLIC_*` usage and risky API error strings |
+| `npm run cap:sync` | Copy Capacitor config into `android/` and `ios/` |
+| `npm run cap:open:android` / `cap:open:ios` | Open Android Studio or Xcode |
 
-## Progressive Web App (PWA)
+### Production
 
-TaskFlow exposes a root [Web App Manifest](https://developer.mozilla.org/en-US/docs/Web/Manifest) (`/manifest.webmanifest`) for platform flows, and a **per-workspace manifest** at `/t/[slug]/manifest` for tenant routes. Add to Home Screen from a tenant URL (e.g. `/t/yta/login`) uses that manifest so **`start_url`** and **`scope`** apply only to that institute.
+1. Set `ROOT_DOMAIN`, `JWT_SECRET` (32+ characters), and `NODE_ENV=production`.
+2. Set `NEXT_PUBLIC_APP_URL` to the public origin. Behind a reverse proxy, send `X-Forwarded-Proto: https` so session cookies are marked `Secure`. `COOKIE_SECURE=true|false` overrides that. `SESSION_MAX_AGE_DAYS` defaults to 7 (maximum 365).
+3. `npm run build && npm start`.
+4. Apply the schema (`npm run db:push` or `prisma migrate deploy`) and seed or create the platform owner.
 
-- **Production:** Install prompts require a **secure origin** (HTTPS). Use your real domain or a tunnel (e.g. ngrok) for testing install behavior—not plain `http://localhost` on all devices.
-- **Icons:** PNG assets are generated from `public/icon.svg`. After changing the SVG, run:
-  ```bash
-  npm run pwa:icons
-  ```
-- **Checking:** Chrome DevTools → **Application** → **Manifest**. On iOS Safari: **Share** → **Add to Home Screen**.
-- **Service worker:** `/sw.js` never caches `/t/*`, `/platform/*`, or `/api/*` (only static assets use the cache). That avoids **stale RSC/HTML** after login and fixes “logged out every time I reopen the PWA” when the SW had cached pre-auth responses.
-- **Staying logged in:** Sessions use httpOnly cookies (`JWT` + `maxAge` aligned). The `Secure` cookie flag follows the **actual request** (URL + `X-Forwarded-Proto`), not `NODE_ENV`, so plain **HTTP** installs (e.g. `http://IP:3000`) still persist cookies. Use **HTTPS** in production when possible; behind a reverse proxy, set `X-Forwarded-Proto: https` so cookies stay `Secure`. Override with `COOKIE_SECURE=true|false` if needed. Optional: `SESSION_MAX_AGE_DAYS` (default 7, max 365) in `.env`.
+Platform login (`/platform/login`) is not tenant login. Platform admins live in `platform_owners`.
 
----
+| Symptom | What to do |
+| --- | --- |
+| “Invalid credentials” on a fresh database | `npm run db:seed`, or `npm run db:platform-owner` to upsert only the platform admin |
+| Password does not match `.env` | Run `npm run db:platform-owner` so the hash matches `PLATFORM_EMAIL` / `PLATFORM_PASSWORD` |
+| Empty or wrong database | Confirm the server `DATABASE_URL` is the database you migrated |
+| Tenant user cannot open the platform | Platform staff use `/platform/login`. Everyone else uses `/t/{slug}/login` |
 
-## 📁 Project Structure
+### PWA and Capacitor
+
+- Root manifest for platform pages; `GET /t/{slug}/manifest` sets `start_url` and `scope` for one workspace. Install prompts need a secure origin.
+- `public/sw.js` does not cache `/t/*`, `/platform/*`, or `/api/*`, so a reopened PWA does not replay a pre-login page.
+- After editing `public/icon.svg`, run `npm run pwa:icons`.
+- Capacitor loads `CAPACITOR_SERVER_URL` (else `NEXT_PUBLIC_APP_URL`) in a WebView. iOS Release builds need HTTPS. Details and auth checks: [docs/MOBILE.md](docs/MOBILE.md).
+- Web push setup: [docs/WEB_PUSH_DEPLOYMENT.md](docs/WEB_PUSH_DEPLOYMENT.md).
+
+### AI and add-ons
+
+Set `GEMINI_API_KEY` and, if you want a non-default model, `GEMINI_MODEL`.
+
+- Executive brief: `POST /api/t/[slug]/ai/executive-brief`. Shown to super admins and level 1–2 users when the company AI add-on is on. Gemini failures return the deterministic metrics brief.
+- LeaderGPT: `POST /api/t/[slug]/ai/leader-qa`. Requires the AI add-on and `aiLeaderQaEnabled` on that user (set from the team page). Answers are SQL-grounded. Bulk create is preview (`bulk_create_preview`) then explicit confirm (`confirm_bulk_create`). Hard cap 50 tasks; above 20 requires a second confirmation. Created tasks are tagged `created_via_ai_bulk`.
+- Chat and recurring routes return 403 unless the module is enabled and `chatAddonEnabled` / `recurringAddonEnabled` is on.
+
+Platform company settings can store deployment mode (`SHARED` or `DEDICATED`), runtime targets, secret refs, and a per-tenant AI budget. Related routes: `PATCH /api/platform/companies/[id]/infra`, `GET|POST /api/platform/companies/[id]/provisioning`, `POST /api/platform/provisioning/run` (platform session or `PROVISIONING_RUN_TOKEN`). `POST /api/platform/migrations/tenant-infra` backfills default infra and add-on rows for existing companies.
+
+## Project structure
 
 ```
 src/
+├── middleware.ts                 # subdomain rewrite + session gate
 ├── app/
-│   ├── platform/          # Platform owner pages
-│   ├── t/[slug]/          # Tenant pages (per company)
-│   ├── api/
-│   │   ├── platform/      # Platform API routes
-│   │   ├── t/[slug]/      # Tenant API routes
-│   │   └── upload/        # File upload
-│   └── globals.css
+│   ├── platform/                 # platform owner UI
+│   ├── t/[slug]/                 # tenant UI (tasks, org, team, chat, billing, …)
+│   ├── signup/                   # public Free / Stripe signup
+│   └── api/
+│       ├── platform/             # companies, billing, provisioning
+│       ├── t/[slug]/             # tenant APIs, including ai/
+│       ├── public/               # checkout and signup
+│       └── webhooks/stripe/      # signature-checked Stripe events
 ├── components/
-│   ├── ui/                # Reusable UI components
-│   ├── layout/            # Platform & Tenant layouts
-│   ├── platform/          # Platform-specific components
-│   └── tenant/            # Tenant-specific components
+│   ├── ui/  layout/  platform/  tenant/
 ├── lib/
-│   ├── prisma.ts           # DB client
-│   ├── auth.ts             # JWT helpers
-│   └── utils.ts            # Utilities
-├── middleware.ts            # Subdomain routing + auth
-└── types/index.ts          # TypeScript types
+│   ├── jwtSecret.ts              # production JWT_SECRET enforcement
+│   ├── auth.ts  authCookies.ts
+│   ├── stripeServer.ts  stripeCheckoutFulfillment.ts
+│   ├── planEntitlements.ts
+│   └── ai/                       # Gemini client, prompts, entitlements
+└── types/
 prisma/
-├── schema.prisma            # Database schema
-└── seed.ts                  # Demo data seed
+├── schema.prisma
+└── seed.ts
+docs/                             # mobile, web push, client-exposure notes
+android/  ios/                    # Capacitor native projects
+public/                           # PWA assets, sw.js, uploaded media
+scripts/                          # seed helpers, PWA icons, client audit
 ```
-
----
-
-## ⚙️ Available Scripts
-
-| Script | Description |
-|--------|-------------|
-| `npm run dev` | Start development server |
-| `npm run build` | Build for production |
-| `npm run db:push` | Push Prisma schema to database |
-| `npm run db:seed` | Seed database with demo data |
-| `npm run db:studio` | Open Prisma Studio (DB browser) |
-| `npm run db:reset` | Reset DB and re-seed |
-| `npm run pwa:icons` | Regenerate PWA PNG icons from `public/icon.svg` |
-| `npm run cap:sync` | Sync Capacitor web assets + config to `android/` / `ios/` |
-| `npm run cap:open:android` | Open Android Studio |
-| `npm run cap:open:ios` | Open Xcode (macOS) |
-
----
-
-## 🏗️ Architecture
-
-- **Framework**: Next.js 14 (App Router)
-- **Database**: PostgreSQL with Prisma ORM
-- **Auth**: Custom JWT (cookies, Edge-compatible)
-- **Styling**: Tailwind CSS (dark mode, mobile-first)
-- **Multi-tenancy**: Middleware subdomain rewriting to `/t/[slug]` paths
-
----
-
-## 🔄 Task Workflow
-
-```
-TODO → IN_PROGRESS → READY_FOR_REVIEW → COMPLETED
-        ↑ (assignee)    ↑ (assignee)      ↑ (creator / upper level)
-```
-
-- **Completed tasks** are auto-archived and hidden from assignee
-- Only the task creator (or higher in hierarchy) can mark as Completed
-- Archived tasks are visible to upper levels
-
----
-
-## 👥 Hierarchy Rules
-
-- Users can only see people **below them** and **above them** in the tree
-- Tasks can only be assigned to **yourself or people below you**
-- To add a team member, lower levels must **submit an approval request**
-- Super admin can directly add any member
-
----
-
-## 🔧 Production Setup
-
-1. Set `ROOT_DOMAIN=yourdomain.com` in environment
-2. Configure your DNS to point `*.yourdomain.com` to your server
-3. Set `JWT_SECRET` to a strong random string
-4. Set `NODE_ENV=production`
-5. Run `npm run build && npm start`
-6. Apply the DB schema (`npm run db:push` or `prisma migrate deploy`) and **seed or create the platform owner** (see below).
-
-### Platform admin login (`/platform/login`) — “Invalid credentials”
-
-That screen is **not** the same as tenant login (`/t/slug/login`). Platform admins are stored in the **`platform_owners`** table (see `prisma/seed.ts`), not in `users`.
-
-**Common causes after deploy**
-
-| Issue | What to do |
-|--------|------------|
-| Database was never seeded | On the server, with `DATABASE_URL` set: `npm run db:seed` (creates `PlatformOwner` + demo data) **or** only `npm run db:platform-owner` to upsert the platform admin only. |
-| Wrong credentials | Defaults after seed (if you did not override env): **Email** `admin@platform.com`, **Password** `Platform@123`. Set `PLATFORM_EMAIL` / `PLATFORM_PASSWORD` in `.env` before seeding, or run `npm run db:platform-owner` to **reset** the password to match your current `.env`. |
-| Wrong DB / empty DB | Confirm `DATABASE_URL` on the droplet points to the same Postgres instance you migrated. |
-| Logging in as tenant | Use **`https://your-host/platform/login`** for platform admin. Tenant users use **`/t/{slug}/login`**. |
-
-**Reset or create platform admin only (no full seed)**
-
-```bash
-# From project root, load .env then:
-npm run db:platform-owner
-```
-
-This upserts `PlatformOwner` using `PLATFORM_EMAIL`, `PLATFORM_PASSWORD`, and `PLATFORM_NAME` from the environment (defaults are the same as in **Default Credentials** above).
-# taskFlow
-
----
-
-## Executive AI Brief (Gemini)
-
-Top-level leaders can generate an on-demand AI brief from the tenant dashboard.
-
-### Setup
-
-1. Add a Gemini key to your environment:
-
-```bash
-GEMINI_API_KEY="your-gemini-api-key"
-```
-
-2. Start the app and log in as a super admin or level 1-2 executive user.
-3. Go to `/t/[slug]/dashboard` and click **Generate Brief** in the **Executive AI Brief** card.
-
-### Notes
-
-- Calls are server-side only (key is never exposed to browser).
-- Endpoint: `POST /api/t/[slug]/ai/executive-brief`
-- If Gemini is unavailable, the app returns a deterministic fallback brief based on current metrics.
-
-### Company AI add-on gating
-
-- AI features are available only when the company billing setting `AI Add-on` is enabled.
-- Platform admins can configure:
-  - `AI Add-on` toggle
-  - `AI Price / Seat`
-  - monthly AI revenue preview (`active users * AI price per seat`)
-- When disabled:
-  - tenant AI UI shows a locked hint
-  - AI API routes return `403`
-
-### LeaderGPT (No RAG)
-
-- Natural-language leadership Q&A is SQL-grounded (no vector retrieval).
-- Endpoint: `POST /api/t/[slug]/ai/leader-qa`
-- Access requirements:
-  - company AI add-on enabled
-  - user-level entitlement `aiLeaderQaEnabled = true`
-- Entitlement is managed by tenant super admin from Team page member details.
-- UI appears as a bottom-right chat bubble on dashboard only.
-
-### LeaderGPT prompt help
-
-- Ask with explicit scope for best outcomes: `direct reports`, `team`, `role`, or specific names.
-- For task creation, include: goal/title, target scope, priority, and due date.
-- For bulk commands, use plain language:
-  - `Create weekly check-in tasks for all direct reports, HIGH priority, due Friday`
-  - `Create onboarding tasks for role supervisors, MEDIUM priority, due next Monday`
-  - `Create status update tasks for Alex, Maria, Tom, due tomorrow`
-- Review preview output before confirm: warnings and skipped entries indicate what needs clarification.
-
-### Bulk planning commands (V1)
-
-- Supported in chat: **bulk create tasks** only.
-- Flow uses strict guardrails:
-  - AI generates a dry-run preview (`bulk_create_preview`)
-  - user must explicitly confirm (`confirm_bulk_create`)
-  - preview includes skipped targets with reason when resolution fails
-  - server revalidates permissions before creating tasks
-- Safety limits:
-  - hard cap: 50 tasks per bulk command
-  - warning shown above 20 tasks + second confirmation required
-  - command rate-limited per user/company
-- Audit trail marker is appended to created task descriptions (`created_via_ai_bulk`).
-
-### Tenant-isolated infra control-plane (hybrid)
-
-- Platform admin can now configure tenant runtime infra from company detail:
-  - deployment mode: `SHARED | DEDICATED`
-  - backend/frontend targets
-  - DB metadata + secret refs (no plaintext credentials in DB)
-  - per-tenant AI provider/model/key ref + daily request budget
-- New APIs:
-  - `PATCH /api/platform/companies/[id]/infra`
-  - `GET|POST /api/platform/companies/[id]/provisioning`
-  - `POST /api/platform/provisioning/run` (platform auth or `PROVISIONING_RUN_TOKEN`)
-- Provisioning is asynchronous via `tenant_provisioning_jobs` with idempotency key support.
-- Runtime resolver endpoint: `GET /api/t/[slug]/runtime`.
-
-### Chat and recurring add-on gating
-
-- `chat` and `recurring` are explicit paid add-ons in company billing.
-- Access requires both:
-  - module enabled in company modules (`chat`, `recurring`)
-  - corresponding billing add-on enabled (`chatAddonEnabled`, `recurringAddonEnabled`)
-- Protected APIs return `403` when disabled:
-  - chat channels/messages APIs
-  - recurring tasks API
-
-### Migration helper
-
-- Existing tenants can be initialized with:
-  - `POST /api/platform/migrations/tenant-infra`
-- It upserts default infra config (`SHARED`, `READY`) and billing add-on rows aligned with current enabled modules.
-

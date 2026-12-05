@@ -9,3 +9,9 @@ out/
 
 # Dependencies
 node_modules/
+
+# macOS Finder metadata
+.DS_Store
+
+# TypeScript incremental build info
+*.tsbuildinfo
